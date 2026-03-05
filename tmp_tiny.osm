@@ -1,0 +1,12 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6">
+  <node id="1001" lat="48.8500" lon="2.3500" />
+  <node id="1002" lat="48.8550" lon="2.3550" />
+  <node id="1003" lat="48.8600" lon="2.3600" />
+  <way id="42">
+    <nd ref="1001" />
+    <nd ref="1002" />
+    <nd ref="1003" />
+    <tag k="highway" v="residential" />
+  </way>
+</osm>
