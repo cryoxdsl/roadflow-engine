@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from api.app.db import get_session, init_db
+from api.app.geocoding import fetch_photon_suggestions
 from api.app.osm_import import import_osm_bbox, import_osm_xml
 from api.app.repository import (
     add_patch,
@@ -23,6 +24,8 @@ from api.app.repository import (
 )
 from api.app.schemas import (
     DemandCreate,
+    GeocodeAutocompleteResponse,
+    GeocodeSuggestion,
     GeoJSONFeature,
     GeoJSONFeatureCollection,
     NetworkImportRequest,
@@ -55,6 +58,21 @@ app.add_middleware(
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/geocode/autocomplete", response_model=GeocodeAutocompleteResponse)
+def geocode_autocomplete(
+    q: str = Query(min_length=2, max_length=256),
+    limit: int = Query(default=5, ge=1, le=10),
+) -> GeocodeAutocompleteResponse:
+    try:
+        suggestions = fetch_photon_suggestions(q, limit)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"geocoding service failed: {exc}") from exc
+    return GeocodeAutocompleteResponse(
+        query=q,
+        suggestions=[GeocodeSuggestion(**item) for item in suggestions],
+    )
 
 
 @app.post("/demands")

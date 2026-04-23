@@ -132,3 +132,14 @@ class NetworkImportRequest(BaseModel):
             if min_lon >= max_lon or min_lat >= max_lat:
                 raise ValueError("invalid bbox ordering")
         return self
+
+
+class GeocodeSuggestion(BaseModel):
+    label: str
+    lon: float
+    lat: float
+
+
+class GeocodeAutocompleteResponse(BaseModel):
+    query: str
+    suggestions: list[GeocodeSuggestion]

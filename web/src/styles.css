@@ -9,7 +9,7 @@ body {
 
 .layout {
   display: grid;
-  grid-template-columns: 320px 1fr;
+  grid-template-columns: var(--panel-width, 320px) 8px 1fr;
   min-height: 100vh;
 }
 
@@ -21,6 +21,17 @@ body {
   flex-direction: column;
   gap: 8px;
   overflow: auto;
+}
+
+.splitter {
+  background: linear-gradient(180deg, #dbeafe 0%, #bfdbfe 100%);
+  border-left: 1px solid #cbd5e1;
+  border-right: 1px solid #cbd5e1;
+  cursor: col-resize;
+}
+
+.splitter-active {
+  background: linear-gradient(180deg, #93c5fd 0%, #60a5fa 100%);
 }
 
 .panel input {
@@ -89,6 +100,11 @@ body {
   font-size: 13px;
   display: grid;
   gap: 4px;
+}
+
+.status-app {
+  border-color: #93c5fd;
+  background: #eff6ff;
 }
 
 .profile-head {
@@ -284,6 +300,10 @@ body {
   .layout {
     grid-template-columns: 1fr;
     grid-template-rows: 520px 1fr;
+  }
+
+  .splitter {
+    display: none;
   }
 
   .panel {

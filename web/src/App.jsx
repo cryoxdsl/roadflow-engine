@@ -42,6 +42,114 @@ function bboxFromCenterRadius(lon, lat, radiusKm) {
   };
 }
 
+function normalizeNodeId(value) {
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+function edgeEndpointIds(feature) {
+  const props = feature?.properties || {};
+  const source = normalizeNodeId(props.source);
+  const target = normalizeNodeId(props.target);
+  if (source && target) return { source, target };
+
+  const edgeId = String(props.edge_id || "");
+  const parsed = edgeId.match(/:(.+)->(.+)$/);
+  if (parsed) {
+    return { source: normalizeNodeId(parsed[1]), target: normalizeNodeId(parsed[2]) };
+  }
+
+  const coords = feature?.geometry?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const first = coords[0];
+  const last = coords[coords.length - 1];
+  if (!Array.isArray(first) || !Array.isArray(last) || first.length < 2 || last.length < 2) return null;
+  const sourceCoord = `${Number(first[0]).toFixed(6)},${Number(first[1]).toFixed(6)}`;
+  const targetCoord = `${Number(last[0]).toFixed(6)},${Number(last[1]).toFixed(6)}`;
+  return { source: sourceCoord, target: targetCoord };
+}
+
+function endpointsFromEdgeId(edgeId) {
+  const parsed = String(edgeId || "").match(/:(.+)->(.+)$/);
+  if (!parsed) return { source: "", target: "" };
+  return { source: normalizeNodeId(parsed[1]), target: normalizeNodeId(parsed[2]) };
+}
+
+function shortestPathEdges(features, startEdgeId, endEdgeId) {
+  const byEdgeId = new Map();
+  const undirectedAdj = new Map();
+  for (const feature of features || []) {
+    const edgeId = String(feature?.properties?.edge_id || "");
+    if (!edgeId) continue;
+    const endpoints = edgeEndpointIds(feature);
+    if (!endpoints) continue;
+    byEdgeId.set(edgeId, endpoints);
+    const a = endpoints.source;
+    const b = endpoints.target;
+    if (!undirectedAdj.has(a)) undirectedAdj.set(a, new Set());
+    if (!undirectedAdj.has(b)) undirectedAdj.set(b, new Set());
+    undirectedAdj.get(a).add({ nextNode: b, edgeId });
+    undirectedAdj.get(b).add({ nextNode: a, edgeId });
+  }
+
+  const start = byEdgeId.get(startEdgeId);
+  const end = byEdgeId.get(endEdgeId);
+  if (!start || !end) return [];
+
+  const candidatePairs = [
+    [start.source, end.source],
+    [start.source, end.target],
+    [start.target, end.source],
+    [start.target, end.target],
+  ];
+
+  let best = null;
+  for (const [origin, destination] of candidatePairs) {
+    if (origin === destination) {
+      const direct = [startEdgeId, endEdgeId];
+      if (!best || direct.length < best.length) best = direct;
+      continue;
+    }
+
+    const queue = [origin];
+    const visited = new Set([origin]);
+    const parent = new Map();
+    let found = false;
+
+    while (queue.length > 0 && !found) {
+      const current = queue.shift();
+      const neighbors = undirectedAdj.get(current) || new Set();
+      for (const connection of neighbors) {
+        const nextNode = connection.nextNode;
+        if (visited.has(nextNode)) continue;
+        visited.add(nextNode);
+        parent.set(nextNode, { node: current, edgeId: connection.edgeId });
+        if (nextNode === destination) {
+          found = true;
+          break;
+        }
+        queue.push(nextNode);
+      }
+    }
+
+    if (!found) continue;
+    const pathEdges = [];
+    let cursor = destination;
+    while (cursor !== origin) {
+      const parentInfo = parent.get(cursor);
+      if (!parentInfo) break;
+      pathEdges.push(parentInfo.edgeId);
+      cursor = parentInfo.node;
+    }
+    pathEdges.reverse();
+    if (!best || pathEdges.length < best.length) best = pathEdges;
+  }
+
+  if (!best) return [];
+  const deduped = Array.from(new Set([startEdgeId, ...best, endEdgeId]));
+  return deduped;
+}
+
 function createModifyPatch(id) {
   return {
     id,
@@ -80,6 +188,11 @@ export default function App() {
   const popupRef = useRef(null);
   const hoverPopupRef = useRef(null);
   const autoFitKeyRef = useRef("");
+  const wasAnyRunActiveRef = useRef(false);
+  const resizeStartRef = useRef({ x: 0, width: 320 });
+  const selectionModeRef = useRef("toggle");
+  const pathSelectionStartEdgeIdRef = useRef("");
+  const currentFeaturesRef = useRef([]);
   const lastFeatureCollectionRef = useRef(emptyFeatureCollection);
   const [originLon, setOriginLon] = useState(2.35);
   const [originLat, setOriginLat] = useState(48.85);
@@ -97,6 +210,8 @@ export default function App() {
   const [bboxMaxLon, setBboxMaxLon] = useState(2.40);
   const [bboxMaxLat, setBboxMaxLat] = useState(48.90);
   const [addressQuery, setAddressQuery] = useState("Paris, France");
+  const [addressSuggestions, setAddressSuggestions] = useState([]);
+  const [isLoadingAddressSuggestions, setIsLoadingAddressSuggestions] = useState(false);
   const [radiusKm, setRadiusKm] = useState(1.5);
   const [geocodeMessage, setGeocodeMessage] = useState("");
   const [networkClearExisting, setNetworkClearExisting] = useState(true);
@@ -106,17 +221,31 @@ export default function App() {
   const [scenarioPatches, setScenarioPatches] = useState([createModifyPatch(1)]);
   const [baselineRunId, setBaselineRunId] = useState("");
   const [scenarioRunId, setScenarioRunId] = useState("");
+  const [existingBaselineRunId, setExistingBaselineRunId] = useState("");
   const [viewMode, setViewMode] = useState("baseline");
   const [runStatuses, setRunStatuses] = useState({});
   const [runBins, setRunBins] = useState({});
   const [isRunning, setIsRunning] = useState(false);
+  const [statusRefreshTick, setStatusRefreshTick] = useState(0);
   const [error, setError] = useState("");
   const [mapReady, setMapReady] = useState(true);
-  const [mapFallback, setMapFallback] = useState(true);
+  const [mapFallback, setMapFallback] = useState(false);
   const [mapFeatureCount, setMapFeatureCount] = useState(0);
   const [currentFeatureCollection, setCurrentFeatureCollection] = useState(emptyFeatureCollection);
   const [autoFitEnabled, setAutoFitEnabled] = useState(true);
   const [timeBin, setTimeBin] = useState(0);
+  const [selectedEdgeIds, setSelectedEdgeIds] = useState([]);
+  const [selectionMode, setSelectionMode] = useState("toggle");
+  const [pathSelectionStartEdgeId, setPathSelectionStartEdgeId] = useState("");
+  const [batchModifyPatch, setBatchModifyPatch] = useState({
+    source: "",
+    target: "",
+    lengthKm: "",
+    speedKph: "",
+    capacityVph: "300",
+  });
+  const [panelWidth, setPanelWidth] = useState(320);
+  const [isResizingPanel, setIsResizingPanel] = useState(false);
 
   const effectiveStartIso = useMemo(() => toValidIso(startTime), [startTime]);
   const effectiveEndIso = useMemo(
@@ -128,6 +257,55 @@ export default function App() {
     const totalMinutes = Math.max(1, durationMinutes);
     return Math.max(1, Math.ceil(totalMinutes / Math.max(1, binMinutes)));
   }, [durationMinutes, binMinutes]);
+
+  useEffect(() => {
+    selectionModeRef.current = selectionMode;
+  }, [selectionMode]);
+
+  useEffect(() => {
+    pathSelectionStartEdgeIdRef.current = pathSelectionStartEdgeId;
+  }, [pathSelectionStartEdgeId]);
+
+  useEffect(() => {
+    currentFeaturesRef.current = currentFeatureCollection?.features || [];
+  }, [currentFeatureCollection]);
+
+  useEffect(() => {
+    const query = String(addressQuery || "").trim();
+    if (query.length < 2) {
+      setAddressSuggestions([]);
+      setIsLoadingAddressSuggestions(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setIsLoadingAddressSuggestions(true);
+      try {
+        const response = await fetch(
+          `${apiBase}/geocode/autocomplete?q=${encodeURIComponent(query)}&limit=5`,
+          { signal: controller.signal }
+        );
+        if (!response.ok) throw new Error("Address autocomplete failed.");
+        const body = await response.json();
+        const suggestions = Array.isArray(body?.suggestions) ? body.suggestions : [];
+        if (!cancelled) setAddressSuggestions(suggestions);
+      } catch (suggestionError) {
+        if (!cancelled && suggestionError?.name !== "AbortError") {
+          setAddressSuggestions([]);
+        }
+      } finally {
+        if (!cancelled) setIsLoadingAddressSuggestions(false);
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [addressQuery]);
 
   function updateProfileRow(id, field, value) {
     setProfileRows((rows) =>
@@ -231,6 +409,32 @@ export default function App() {
     );
   }
 
+  function syncSingleSelectionToModifyPatch(selectedIds, features) {
+    if (!Array.isArray(selectedIds) || selectedIds.length !== 1) return;
+    const selectedEdgeId = String(selectedIds[0] || "");
+    if (!selectedEdgeId) return;
+    const selectedFeature = (features || []).find(
+      (feature) => String(feature?.properties?.edge_id || "") === selectedEdgeId
+    );
+    const endpoints = edgeEndpointIds(selectedFeature) || endpointsFromEdgeId(selectedEdgeId);
+    const source = normalizeNodeId(endpoints?.source || "");
+    const target = normalizeNodeId(endpoints?.target || "");
+
+    setScenarioPatches((patches) => {
+      const firstModifyIndex = patches.findIndex((patch) => patch.patchType === "MODIFY_EDGE");
+      if (firstModifyIndex === -1) return patches;
+      const next = [...patches];
+      const existing = next[firstModifyIndex];
+      next[firstModifyIndex] = {
+        ...existing,
+        edgeId: selectedEdgeId,
+        source: source || existing.source,
+        target: target || existing.target,
+      };
+      return next;
+    });
+  }
+
   function addScenarioPatch(type) {
     setScenarioPatches((patches) => {
       const nextId = patches.length > 0 ? Math.max(...patches.map((patch) => patch.id)) + 1 : 1;
@@ -241,6 +445,33 @@ export default function App() {
 
   function removeScenarioPatch(id) {
     setScenarioPatches((patches) => (patches.length > 1 ? patches.filter((patch) => patch.id !== id) : patches));
+  }
+
+  function updateBatchModifyPatch(field, value) {
+    setBatchModifyPatch((previous) => ({ ...previous, [field]: value }));
+  }
+
+  function addSelectedEdgesAsModifyPatches() {
+    const deduped = Array.from(new Set(selectedEdgeIds.filter(Boolean)));
+    if (deduped.length === 0) {
+      setError("Select at least one edge on the map before adding batch MODIFY_EDGE patches.");
+      return;
+    }
+    setError("");
+    setScenarioPatches((patches) => {
+      const maxId = patches.length > 0 ? Math.max(...patches.map((patch) => patch.id)) : 0;
+      const additions = deduped.map((edgeId, index) => ({
+        id: maxId + index + 1,
+        patchType: "MODIFY_EDGE",
+        edgeId,
+        source: batchModifyPatch.source,
+        target: batchModifyPatch.target,
+        lengthKm: batchModifyPatch.lengthKm,
+        speedKph: batchModifyPatch.speedKph,
+        capacityVph: batchModifyPatch.capacityVph,
+      }));
+      return [...patches, ...additions];
+    });
   }
 
   function toOptionalNumber(value) {
@@ -403,10 +634,52 @@ export default function App() {
           ],
         },
       });
+      map.addLayer({
+        id: "edges-selected",
+        type: "line",
+        source: "edges",
+        layout: { visibility: "none" },
+        paint: {
+          "line-width": 6,
+          "line-color": "#0ea5e9",
+          "line-opacity": 0.95,
+        },
+        filter: ["==", ["get", "edge_id"], ""],
+      });
 
       map.on("click", "edges-line", (event) => {
         const feature = event.features?.[0];
         if (!feature) return;
+        const edgeId = String(feature?.properties?.edge_id || "");
+        const activeSelectionMode = selectionModeRef.current;
+        const anchorEdgeId = pathSelectionStartEdgeIdRef.current;
+        if (edgeId && activeSelectionMode === "path_between") {
+          if (!anchorEdgeId) {
+            pathSelectionStartEdgeIdRef.current = edgeId;
+            setPathSelectionStartEdgeId(edgeId);
+            setSelectedEdgeIds((previous) => (previous.includes(edgeId) ? previous : [...previous, edgeId]));
+          } else {
+            const corridor = shortestPathEdges(
+              currentFeaturesRef.current,
+              anchorEdgeId,
+              edgeId
+            );
+            if (corridor.length > 0) {
+              setSelectedEdgeIds((previous) => Array.from(new Set([...previous, ...corridor])));
+              setError("");
+            } else {
+              setError("No connected corridor found between selected segments in current view.");
+            }
+            pathSelectionStartEdgeIdRef.current = "";
+            setPathSelectionStartEdgeId("");
+          }
+        } else if (edgeId) {
+          setSelectedEdgeIds((previous) =>
+            previous.includes(edgeId)
+              ? previous.filter((current) => current !== edgeId)
+              : [...previous, edgeId]
+          );
+        }
         const lngLat = event.lngLat;
         if (popupRef.current) popupRef.current.remove();
         popupRef.current = new maplibregl.Popup({ closeButton: true, closeOnClick: false })
@@ -469,6 +742,9 @@ export default function App() {
       map.off("styledata", bootstrapMap);
       if (popupRef.current) popupRef.current.remove();
       if (hoverPopupRef.current) hoverPopupRef.current.remove();
+      popupRef.current = null;
+      hoverPopupRef.current = null;
+      mapInstanceRef.current = null;
       map.remove();
     };
   }, []);
@@ -512,6 +788,16 @@ export default function App() {
     ]);
   }
 
+  function applySelectionStyle(edgeIds) {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    if (!map.getLayer("edges-selected")) return;
+    const ids = Array.isArray(edgeIds) ? edgeIds : [];
+    const hasSelection = ids.length > 0;
+    map.setLayoutProperty("edges-selected", "visibility", hasSelection ? "visible" : "none");
+    map.setFilter("edges-selected", ["in", ["get", "edge_id"], ["literal", ids]]);
+  }
+
   async function fetchFeatureCollection() {
     const bust = `&_ts=${Date.now()}`;
     if (viewMode === "baseline") {
@@ -544,6 +830,7 @@ export default function App() {
     if (!mapReady) return undefined;
     if (mapInstanceRef.current && !mapFallback) {
       applyLayerStyle(viewMode);
+      applySelectionStyle(selectedEdgeIds);
     }
     fetchFeatureCollection()
       .then((data) => {
@@ -556,6 +843,7 @@ export default function App() {
         lastFeatureCollectionRef.current = data;
         setCurrentFeatureCollection(data);
         setMapFeatureCount(Array.isArray(data?.features) ? data.features.length : 0);
+        setError((previous) => (previous === "Failed to load map data." ? "" : previous));
 
         const autoFitKey = `${viewMode}-${baselineRunId}-${scenarioRunId}`;
         if (autoFitEnabled && autoFitKeyRef.current !== autoFitKey) {
@@ -569,7 +857,21 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [autoFitEnabled, baselineRunId, mapFallback, mapReady, scenarioRunId, timeBin, viewMode]);
+  }, [
+    autoFitEnabled,
+    baselineRunId,
+    mapFallback,
+    mapReady,
+    scenarioRunId,
+    selectedEdgeIds,
+    statusRefreshTick,
+    timeBin,
+    viewMode,
+  ]);
+
+  useEffect(() => {
+    syncSingleSelectionToModifyPatch(selectedEdgeIds, currentFeatureCollection?.features || []);
+  }, [currentFeatureCollection, selectedEdgeIds]);
 
   const fallbackPaths = useMemo(() => {
     const features = currentFeatureCollection?.features || [];
@@ -626,7 +928,7 @@ export default function App() {
   useEffect(() => {
     const ids = [baselineRunId, scenarioRunId].filter(Boolean);
     if (ids.length === 0) return undefined;
-    const intervalId = window.setInterval(async () => {
+    const fetchStatuses = async () => {
       const next = {};
       const nextBins = {};
       await Promise.all(
@@ -652,9 +954,59 @@ export default function App() {
         (status) => status.status === "QUEUED" || status.status === "RUNNING"
       );
       if (!active) setIsRunning(false);
-    }, 2000);
-    return () => window.clearInterval(intervalId);
+      if (active || wasAnyRunActiveRef.current !== active) {
+        setStatusRefreshTick((prev) => prev + 1);
+      }
+      wasAnyRunActiveRef.current = active;
+      return active;
+    };
+
+    let stopped = false;
+    let intervalId = null;
+    const bootstrapPolling = async () => {
+      const active = await fetchStatuses();
+      if (stopped || !active) return;
+      intervalId = window.setInterval(async () => {
+        const stillActive = await fetchStatuses();
+        if (!stillActive && intervalId) {
+          window.clearInterval(intervalId);
+          intervalId = null;
+        }
+      }, 2000);
+    };
+
+    bootstrapPolling().catch(() => {});
+    return () => {
+      stopped = true;
+      if (intervalId) window.clearInterval(intervalId);
+    };
   }, [baselineRunId, scenarioRunId]);
+
+  const trackedStatuses = useMemo(
+    () => [baselineRunId, scenarioRunId].filter(Boolean).map((id) => runStatuses[id]).filter(Boolean),
+    [baselineRunId, scenarioRunId, runStatuses]
+  );
+  const hasActiveRun = trackedStatuses.some(
+    (status) => status?.status === "QUEUED" || status?.status === "RUNNING"
+  );
+  const appStateLabel = useMemo(() => {
+    if (error) return "ERROR";
+    if (isImportingNetwork) return "IMPORTING_NETWORK";
+    if (hasActiveRun || isRunning) return "RUNNING_SIMULATION";
+    return "IDLE";
+  }, [error, hasActiveRun, isImportingNetwork, isRunning]);
+  const appStateDetail = useMemo(() => {
+    if (appStateLabel === "ERROR") return error || "Unknown error";
+    if (appStateLabel === "IMPORTING_NETWORK") return "Importing OSM network";
+    if (appStateLabel === "RUNNING_SIMULATION") {
+      const baseline = baselineRunId ? runStatuses[baselineRunId] : null;
+      const scenario = scenarioRunId ? runStatuses[scenarioRunId] : null;
+      const baselineText = baseline ? `${baseline.status} ${Math.round((baseline.progress || 0) * 100)}%` : "n/a";
+      const scenarioText = scenario ? `${scenario.status} ${Math.round((scenario.progress || 0) * 100)}%` : "n/a";
+      return `baseline: ${baselineText} | scenario: ${scenarioText}`;
+    }
+    return "Waiting for user action";
+  }, [appStateLabel, baselineRunId, error, runStatuses, scenarioRunId]);
 
   async function createDemand() {
     const profile = buildDemandProfile();
@@ -738,19 +1090,21 @@ export default function App() {
     }
 
     try {
-      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query)}`;
-      const response = await fetch(url, {
-        headers: { Accept: "application/json" },
-      });
-      if (!response.ok) throw new Error("Geocoding request failed.");
-      const results = await response.json();
-      if (!Array.isArray(results) || results.length === 0) {
+      const response = await fetch(
+        `${apiBase}/geocode/autocomplete?q=${encodeURIComponent(query)}&limit=1`
+      );
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(body?.detail || "Geocoding request failed.");
+      }
+      const results = Array.isArray(body?.suggestions) ? body.suggestions : [];
+      if (results.length === 0) {
         throw new Error("Address not found.");
       }
 
       const first = results[0];
-      const lat = Number(first.lat);
       const lon = Number(first.lon);
+      const lat = Number(first.lat);
       if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
         throw new Error("Invalid geocoding response.");
       }
@@ -834,15 +1188,71 @@ export default function App() {
   const baselineStatus = baselineRunId ? runStatuses[baselineRunId] : null;
   const scenarioStatus = scenarioRunId ? runStatuses[scenarioRunId] : null;
 
+  function attachExistingBaselineRun() {
+    const runId = String(existingBaselineRunId || "").trim();
+    if (!runId) {
+      setError("Baseline run id is required.");
+      return;
+    }
+    setError("");
+    setBaselineRunId(runId);
+    setViewMode("baseline");
+  }
+
   function recenterMap() {
     fitToFeatureCollection(lastFeatureCollectionRef.current, 450);
   }
 
+  function startPanelResize(event) {
+    resizeStartRef.current = { x: event.clientX, width: panelWidth };
+    setIsResizingPanel(true);
+  }
+
+  useEffect(() => {
+    if (!isResizingPanel) return undefined;
+
+    const onMove = (event) => {
+      const delta = event.clientX - resizeStartRef.current.x;
+      const maxWidth = Math.max(320, window.innerWidth - 420);
+      const nextWidth = Math.max(260, Math.min(maxWidth, resizeStartRef.current.width + delta));
+      setPanelWidth(nextWidth);
+    };
+    const onUp = () => setIsResizingPanel(false);
+
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [isResizingPanel]);
+
   return (
-    <div className="layout">
+    <div className="layout" style={{ "--panel-width": `${panelWidth}px` }}>
       <aside className="panel">
         <h1>Roadflow Engine</h1>
         <p>Create demand, launch baseline/scenario runs, then inspect baseline, scenario or diff.</p>
+        <div className="status status-app">
+          <div>Application state: {appStateLabel}</div>
+          <div>{appStateDetail}</div>
+          <div>Map: {mapReady ? (mapFallback ? "fallback mode" : "ready") : "initializing"}</div>
+        </div>
+
+        <label htmlFor="existingBaselineRunId">Follow existing baseline run</label>
+        <input
+          id="existingBaselineRunId"
+          type="text"
+          placeholder="run_id"
+          value={existingBaselineRunId}
+          onChange={(e) => setExistingBaselineRunId(e.target.value)}
+        />
+        <button type="button" className="secondary" onClick={attachExistingBaselineRun}>
+          Track this baseline run
+        </button>
 
         <div className="profile-head">
           <label>Network import (bbox)</label>
@@ -853,8 +1263,15 @@ export default function App() {
           type="text"
           value={addressQuery}
           onChange={(e) => setAddressQuery(e.target.value)}
+          list="addressSuggestions"
           placeholder="ex: 10 Downing St, London"
         />
+        <datalist id="addressSuggestions">
+          {addressSuggestions.map((suggestion) => (
+            <option key={`${suggestion.lon}-${suggestion.lat}-${suggestion.label}`} value={suggestion.label} />
+          ))}
+        </datalist>
+        {isLoadingAddressSuggestions ? <div className="info">Searching addresses...</div> : null}
         <div className="grid-2">
           <label htmlFor="radiusKm">Radius km</label>
           <input
@@ -1051,6 +1468,78 @@ export default function App() {
 
         {scenarioEnabled ? (
           <>
+            <div className="scenario-patch">
+              <div className="profile-hint">Map selection: click edges to toggle selection.</div>
+              <div className="profile-hint">Selected segments: {selectedEdgeIds.length}</div>
+              <div className="profile-actions">
+                <label htmlFor="selectionMode">Selection mode</label>
+                <select
+                  id="selectionMode"
+                  value={selectionMode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value;
+                    setSelectionMode(nextMode);
+                    pathSelectionStartEdgeIdRef.current = "";
+                    setPathSelectionStartEdgeId("");
+                  }}
+                >
+                  <option value="toggle">toggle single segments</option>
+                  <option value="path_between">path between 2 segments</option>
+                </select>
+              </div>
+              {selectionMode === "path_between" ? (
+                <div className="profile-hint">
+                  {pathSelectionStartEdgeId
+                    ? `Path anchor selected: ${pathSelectionStartEdgeId}. Click second segment.`
+                    : "Path mode: click first segment, then second segment to auto-select intermediate edges."}
+                </div>
+              ) : null}
+              <div className="scenario-grid">
+                <input
+                  placeholder="batch capacity_vph"
+                  value={batchModifyPatch.capacityVph}
+                  onChange={(e) => updateBatchModifyPatch("capacityVph", e.target.value)}
+                />
+                <input
+                  placeholder="batch speed_kph"
+                  value={batchModifyPatch.speedKph}
+                  onChange={(e) => updateBatchModifyPatch("speedKph", e.target.value)}
+                />
+                <input
+                  placeholder="batch length_km"
+                  value={batchModifyPatch.lengthKm}
+                  onChange={(e) => updateBatchModifyPatch("lengthKm", e.target.value)}
+                />
+                <input
+                  placeholder="batch source (optional)"
+                  value={batchModifyPatch.source}
+                  onChange={(e) => updateBatchModifyPatch("source", e.target.value)}
+                />
+                <input
+                  placeholder="batch target (optional)"
+                  value={batchModifyPatch.target}
+                  onChange={(e) => updateBatchModifyPatch("target", e.target.value)}
+                />
+              </div>
+              <div className="profile-actions">
+                <button type="button" className="secondary" onClick={addSelectedEdgesAsModifyPatches}>
+                  Add MODIFY_EDGE patches from selection
+                </button>
+                <button type="button" className="secondary" onClick={() => setSelectedEdgeIds([])}>
+                  Clear map selection
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    pathSelectionStartEdgeIdRef.current = "";
+                    setPathSelectionStartEdgeId("");
+                  }}
+                >
+                  Reset path anchor
+                </button>
+              </div>
+            </div>
             <div className="profile-head">
               <label>Scenario patches</label>
               <div className="profile-actions">
@@ -1245,6 +1734,17 @@ export default function App() {
         <button type="button" className="secondary" onClick={recenterMap}>
           Recenter map
         </button>
+        <button
+          type="button"
+          className="secondary"
+          onClick={() => {
+            setSelectedEdgeIds([]);
+            pathSelectionStartEdgeIdRef.current = "";
+            setPathSelectionStartEdgeId("");
+          }}
+        >
+          Clear selected edge(s)
+        </button>
         <label className="checkbox-row">
           <input
             type="checkbox"
@@ -1266,6 +1766,13 @@ export default function App() {
         <div>Bin: {timeBin} / {effectiveMaxTimeBin}</div>
         {error ? <div className="error">{error}</div> : null}
       </aside>
+      <div
+        className={`splitter ${isResizingPanel ? "splitter-active" : ""}`}
+        onMouseDown={startPanelResize}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize side panel"
+      />
       <main className="map-wrap">
         <div className={`map ${mapFallback ? "map-hidden" : ""}`} ref={mapRef} />
         {mapFallback ? (

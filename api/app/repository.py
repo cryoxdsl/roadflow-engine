@@ -233,6 +233,8 @@ def get_edge_features(session: Session, run_id: str, time_bin: int) -> list[dict
                 "geometry": _row_geometry(session, edge.geom, edge.edge_id),
                 "properties": {
                     "edge_id": edge.edge_id,
+                    "source": edge.source,
+                    "target": edge.target,
                     "flow_vph": result.flow_vph,
                     "queue_veh": result.queue_veh,
                     "delay_s": result.delay_s,
@@ -280,6 +282,8 @@ def get_diff_features(
                 "geometry": _row_geometry(session, edge.geom, edge.edge_id),
                 "properties": {
                     "edge_id": edge_id,
+                    "source": edge.source,
+                    "target": edge.target,
                     "delta_flow_vph": a.flow_vph - b.flow_vph,
                     "delta_queue_veh": a.queue_veh - b.queue_veh,
                     "delta_delay_s": a.delay_s - b.delay_s,

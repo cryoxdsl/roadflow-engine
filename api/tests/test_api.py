@@ -223,6 +223,47 @@ def test_import_network_from_bbox(monkeypatch: pytest.MonkeyPatch) -> None:
     assert body["edges_count"] == 34
 
 
+def test_geocode_autocomplete() -> None:
+    client = TestClient(app)
+
+    def _fake_fetch_photon_suggestions(query: str, limit: int = 5) -> list[dict]:
+        assert query == "Paris"
+        assert limit == 3
+        return [{"label": "Paris, Ile-de-France, France", "lon": 2.35, "lat": 48.85}]
+
+    from api.app import main as main_module
+
+    original = main_module.fetch_photon_suggestions
+    try:
+        main_module.fetch_photon_suggestions = _fake_fetch_photon_suggestions
+        res = client.get("/geocode/autocomplete", params={"q": "Paris", "limit": 3})
+    finally:
+        main_module.fetch_photon_suggestions = original
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["query"] == "Paris"
+    assert len(body["suggestions"]) == 1
+    assert body["suggestions"][0]["label"] == "Paris, Ile-de-France, France"
+
+
+def test_geocode_autocomplete_service_failure() -> None:
+    client = TestClient(app)
+    from api.app import main as main_module
+
+    original = main_module.fetch_photon_suggestions
+    try:
+        def _boom(query: str, limit: int = 5) -> list[dict]:
+            raise RuntimeError("boom")
+
+        main_module.fetch_photon_suggestions = _boom
+        res = client.get("/geocode/autocomplete", params={"q": "Paris"})
+    finally:
+        main_module.fetch_photon_suggestions = original
+
+    assert res.status_code == 502
+
+
 def test_end_to_end_pipeline_with_diff() -> None:
     client = TestClient(app)
     now = datetime.now(timezone.utc)
